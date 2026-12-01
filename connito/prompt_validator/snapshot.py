@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -153,12 +154,17 @@ LOSS_SELECTION = ("per (cycle_number, validator_slot) group of the source's fres
                   "descending, then lowest uid; by incentive when any other fetch fails after retries, its time "
                   "budget runs out or fewer than min_scored in-group miners are scored")
 # Names reward's rule for copies of one model hash, hashed too: change it together with reward.originals and
-# first_held.
+# first_held, and fetch.near_copy_groups.
 COPY_REWARD = ("one place per model hash, to the hotkey whose verified signed miner commit on chain held it at the "
                f"earliest training cycle from {LOOKBACK_TRAINING_CYCLES} before the cutoff's to the cutoff's, read at "
                "each one's commit blocks; within that training cycle the earliest commitment block, then lowest uid, "
                "so a hash held since before the first of them goes by that first one's; none if that hotkey has no "
-               "kept commit, fetched or not, that signed it; copies get 0")
+               "kept commit, fetched or not, that signed it; copies get 0, near-copies too, as copies of their group "
+               "original's hash: fetched models walked by first_seen_training_cycle, then signed commit block, either "
+               "missing last, then uid, each joins the first group whose original it is within 1% of in every "
+               "residual part by ||a - b|| / ||b||, b the original's, else starts one; a part, gate_proj, up_proj, "
+               "down_proj or residual_router, is the float32 samples of its tensors in key order, every 256th entry "
+               "from the first, the router whole")
 # Names how reward scores a model (the reported model_score), hashed so a cycle scored under another rule is not
 # rewarded under this one: change it together with reward.run_reward.
 REWARD_RULE = "a qualified original's score is its mean expected_score over the pool prompts"
@@ -661,7 +667,8 @@ def run_snapshot(config, scoring_cycle_id: int) -> list[dict]:
     for stale in out_dir.glob(answers_file_name("*")):  # an earlier run's: a rerun would take it for this one's
         stale.unlink()
     for task, data in answer_files.items():
-        (out_dir / answers_file_name(task)).write_bytes(data)
+        with open(out_dir / answers_file_name(task), "wb", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+            f.write(data)  # owner-only, as stage_io.write_rows: the answers are private
     for name, rows in (("miner_prompts.jsonl", miner), ("request.json", [request])):
         if pv.judge_miner_prompts:
             write_rows(out_dir / name, rows)  # request.json: one JSON line, which json.load reads as the object

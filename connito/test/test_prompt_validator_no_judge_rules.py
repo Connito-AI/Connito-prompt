@@ -56,6 +56,6 @@ def test_without_the_judges_rules_the_config_loads_and_the_judge_is_refused():
                for v in out["miner_defaults"].values()), out["miner_defaults"]
     # The judge-off pins (as in test_prompt_validator_loss_rank.py): judge off, the
     # hash is the one with the rules present.
-    assert out["off"] == "112fef30cb4b6650617191bfb2035d2a9a0218909967435de8fbf63ff154ff58"
-    assert out["off_all"] == "f3c3946dd3b1a898152cab56fc4a34080439fbfca3b3fa7faa982cb3c09f87a7"
+    assert out["off"] == "7ea75b6f69c01f8ea752ae387be382f11f1a9777140a6dd306d26aba6b18d383"
+    assert out["off_all"] == "3c167e5ff18ba70abb4ea32f5509332125aa8c15bd4c4c3e1a1ff1eed5c261c5"
     assert "judge_miner_prompts needs the judge's rules, judge_rules.json" in out["judge_on"]

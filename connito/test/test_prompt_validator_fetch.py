@@ -3,6 +3,7 @@ import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from bittensor.sp_core import Keypair
@@ -186,7 +187,9 @@ def test_passing_models_are_kept_and_each_failure_is_recorded(config, hf):
         (6, "bad_residual_shard"), (7, "timeout"), (8, "repo_unavailable"), (9, "file_missing"),
         (10, "download_error"),
     ]
-    assert all(list(r) == ["uid", "hotkey", "path", "reason"] for r in rows)
+    assert all(list(r) == ["uid", "hotkey", "model_hash", "path", "reason", "group", "path_norm"] for r in rows)
+    assert rows[0]["group"] == rows[1]["group"] == rows[0]["model_hash"] and rows[0]["path_norm"] > 0
+    assert all(r["group"] is None and r["path_norm"] is None for r in rows[2:])
     assert rows[0]["path"] == rows[1]["path"] and Path(rows[0]["path"]).name == FILENAME
     assert Path(rows[0]["path"]).is_file()
     assert all(r["path"] is None for r in rows[2:])
@@ -496,3 +499,117 @@ def test_a_source_counts_when_any_of_its_models_needs_the_download(config, hf, f
     with pytest.raises(RuntimeError, match="1 downloads"):
         fetch.run_fetch(config, CYCLE_ID)
     assert hf.calls == []
+
+
+def _parts(**scaled):
+    """A fingerprint of four parts, each part's vector times scaled[part] (1 by default)."""
+    rng = np.random.default_rng(0)
+    return {part: rng.standard_normal(4096).astype(np.float32) * scaled.get(part, 1.0) for part in fetch.PARTS}
+
+
+def test_a_model_is_a_near_copy_only_when_every_part_is_within_1_percent():
+    base = _parts()
+    assert _distances(base, base) == dict.fromkeys(fetch.PARTS, 0.0)
+    for part in fetch.PARTS:
+        assert _distances(_parts(**{part: 1.0099}), base)[part] == pytest.approx(0.0099, rel=1e-4)
+        within = fetch.near_copy_groups([_commit(1, "a", 1), _commit(2, "b", 2)],
+                                        {"a": base, "b": _parts(**{part: 1.0099})})
+        beyond = fetch.near_copy_groups([_commit(1, "a", 1), _commit(2, "b", 2)],
+                                        {"a": base, "b": _parts(**{part: 1.0101})})
+        assert (within["b"], beyond["b"]) == ("a", "b")
+
+
+def _commit(uid, model_hash, block, first_seen=17600):
+    return {"uid": uid, "hotkey": f"hk{uid}", "model_hash": model_hash, "signed_commit_block": block,
+            "first_seen_training_cycle": first_seen}
+
+
+def _residual(seed, down_scale=1.0):
+    """A float32 residual shard with wide gate and up and a small down, as trained ones are."""
+    torch.manual_seed(seed)
+    shard = {}
+    for layer in (1, 2):
+        prefix = f"model.layers.{layer}.mlp"
+        shard[f"{prefix}.residual_experts.0.gate_proj.weight"] = torch.randn(64, 256)
+        shard[f"{prefix}.residual_experts.0.up_proj.weight"] = torch.randn(64, 256)
+        shard[f"{prefix}.residual_experts.0.down_proj.weight"] = torch.randn(256, 64) * 0.01 * down_scale
+        shard[f"{prefix}.residual_router.weight"] = torch.randn(1, 256)
+    return shard
+
+
+def test_the_fingerprint_keeps_parts_apart_so_a_down_change_shows_behind_gate_and_up(tmp_path):
+    shards = {"base": _residual(0), "down": _residual(0, down_scale=1.05), "gate": _residual(0)}
+    shards["gate"]["model.layers.1.mlp.residual_experts.0.gate_proj.weight"] *= 1.005
+    prints = {}
+    for name, shard in shards.items():
+        save_file(shard, str(tmp_path / f"{name}.safetensors"))
+        prints[name], _ = fetch.fingerprint(tmp_path / f"{name}.safetensors")
+    # Every 256th entry from the first of each expert weight, each router whole, over both layers in key order.
+    assert {part: len(v) for part, v in prints["base"].items()} == {
+        "gate_proj": 128, "up_proj": 128, "down_proj": 128, "residual_router": 512}
+    gate = [shards["base"][f"model.layers.{layer}.mlp.residual_experts.0.gate_proj.weight"].flatten()[::256]
+            for layer in (1, 2)]
+    assert np.array_equal(prints["base"]["gate_proj"], torch.cat(gate).numpy())
+    assert all(v.dtype == np.float32 for v in prints["base"].values())
+    down = _distances(prints["down"], prints["base"])
+    assert down["down_proj"] == pytest.approx(0.05, rel=1e-3) and down["gate_proj"] == 0.0
+    # On one vector of all four parts, the 5% change in down would hide behind gate and up.
+    whole = {n: np.concatenate([prints[n][p] for p in fetch.PARTS]) for n in ("down", "base")}
+    assert np.linalg.norm(whole["down"] - whole["base"]) / np.linalg.norm(whole["base"]) < 0.01
+    assert fetch.near_copy_groups([_commit(1, "base", 1), _commit(2, "down", 2), _commit(3, "gate", 3)], prints) == {
+        "base": "base", "down": "down", "gate": "base"}
+
+
+def test_the_path_norm_sums_gate_up_and_down_norms_over_every_hidden_unit(tmp_path):
+    shard = {"l.residual_experts.0.gate_proj.weight": torch.ones(2, 3),
+             "l.residual_experts.0.up_proj.weight": torch.full((2, 3), 2.0),
+             "l.residual_experts.0.down_proj.weight": torch.ones(3, 2).to(torch.bfloat16),
+             "l.residual_router.weight": torch.ones(1, 3)}
+    save_file(shard, str(tmp_path / "s.safetensors"))
+    _, path_norm = fetch.fingerprint(tmp_path / "s.safetensors")
+    # Per hidden unit: sqrt(3) x 2 sqrt(3) x sqrt(3); two of them.
+    assert path_norm == pytest.approx(2 * 6 * 3 ** 0.5, rel=1e-6)
+
+
+def test_groups_follow_the_first_seen_training_cycle_then_the_signed_commit_block_then_uid():
+    base = _parts()
+    prints = {"a": base, "b": _parts(gate_proj=0.995), "c": _parts(gate_proj=1.008), "d": _parts(gate_proj=1.5)}
+    # b committed first, so a (lower uid) is the copy; c is within 1% of a but not of b, the group's original, so it
+    # starts its own group; d, on b's block with a higher uid, is its own.
+    models = [_commit(1, "a", 20), _commit(5, "b", 10), _commit(3, "c", 30), _commit(7, "d", 10)]
+    assert fetch.near_copy_groups(models, prints) == {"b": "b", "d": "d", "a": "b", "c": "c"}
+    # On one block, the lower uid is the original.
+    assert fetch.near_copy_groups([_commit(2, "a", 10), _commit(1, "b", 10)], prints) == {"b": "b", "a": "b"}
+    # A commit with no block comes after every block.
+    assert fetch.near_copy_groups([_commit(1, "a", None), _commit(2, "b", 99)], prints) == {"b": "b", "a": "b"}
+    # The block is renewed each cycle: a copier that commits first is still the copy of the hash first held earlier.
+    copier, incumbent = _commit(1, "a", 10, first_seen=17610), _commit(2, "b", 50, first_seen=17600)
+    assert fetch.near_copy_groups([copier, incumbent], prints) == {"b": "b", "a": "b"}
+    # A hash with no first-seen cycle comes after every one that has one.
+    no_first = _commit(1, "a", 10, first_seen=None)
+    assert fetch.near_copy_groups([no_first, _commit(2, "b", 50)], prints) == {"b": "b", "a": "b"}
+
+
+def test_a_near_copy_is_grouped_with_its_original_and_a_rerun_keeps_the_groups(config, hf):
+    original = _shard(0)
+    near = {**original}
+    key = sorted(near)[0]
+    near[key] = near[key].clone()
+    near[key].view(-1)[5] += 1  # off the sampled entries: another hash, the same fingerprint
+    models = [{**_model(1, original), "signed_commit_block": 20, "first_seen_training_cycle": 17600},
+              {**_model(2, near), "signed_commit_block": 10, "first_seen_training_cycle": 17605}]
+    for model, served in zip(models, [original, near], strict=True):
+        _serve(hf, model, served)
+    _snapshot(config, models)
+
+    rows = fetch.run_fetch(config, CYCLE_ID)
+
+    assert rows[0]["model_hash"] != rows[1]["model_hash"]
+    assert [r["group"] for r in rows] == [rows[0]["model_hash"]] * 2  # uid 1's hash was held first
+    assert rows[0]["path_norm"] == fetch.fingerprint(rows[0]["path"])[1]
+    assert fetch.run_fetch(config, CYCLE_ID) == rows and len(hf.calls) == 2  # reused, not downloaded again
+
+
+def _distances(a, b):
+    import numpy as np
+    return {p: float(np.linalg.norm(a[p] - b[p]) / np.linalg.norm(b[p])) for p in fetch.PARTS}

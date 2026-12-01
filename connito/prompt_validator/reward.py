@@ -1,7 +1,7 @@
 """Stage 6: reward the model miners by their mean expected_score over the pool prompts, and weight the best of them.
 
 A miner (uid, hotkey, model_hash) qualifies with at least `reward_min_prompts` scored prompts; only qualified
-originals (see originals; copies of a model_hash get 0) are ranked. The top `reward_top_miners` by mean, a tie at
+originals (see originals; copies and near-copies get 0) are ranked. The top `reward_top_miners` by mean, a tie at
 the cut included, share weight 1 by `reward_shares`; a mean of 0 gets none. Phase 1 writes reward.jsonl only.
 """
 from __future__ import annotations
@@ -77,7 +77,12 @@ def run_reward(config, scoring_cycle_id: int) -> list[dict]:
     blocks = {(m["uid"], m["hotkey"]): m["signed_commit_block"] for m in models}
     first = originals(models)
     # A copy gets 0 even when its original was not fetched or not committed: that model then has no ranked row.
-    copy_of = {m: first[m[2]].hotkey for m in by_miner if m[2] in first and first[m[2]] != Original(*m[:2])}
+    # A near-copy is a copy of its group original's hash; no fetch stage when scores ran on answers written elsewhere.
+    fetch_path = stage_path(pv.runs_dir, scoring_cycle_id, "fetch")
+    groups = {(r["uid"], r["hotkey"]): r["group"] for r in (read_rows(fetch_path) if fetch_path.exists() else ())
+              if r["path"]}
+    copy_of = {m: first[g].hotkey for m in by_miner
+               if (g := groups.get(m[:2], m[2])) in first and first[g] != Original(*m[:2])}
     qualified = {m for m, scores in by_miner.items() if len(scores) >= pv.reward_min_prompts}
     ranked = qualified - copy_of.keys()
     means = {miner: math.fsum(by_miner[miner].values()) / len(by_miner[miner]) for miner in ranked}  # order-free

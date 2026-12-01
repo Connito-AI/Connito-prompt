@@ -233,6 +233,31 @@ def test_three_copies_of_the_top_model_take_one_place(config, caplog):
         assert field in line
 
 
+def _write_fetch(config, groups: dict[int, tuple[str, str]]) -> None:
+    """The fetch stage's rows: uid -> (model_hash, its near-copy group)."""
+    write_rows(stage_path(config.prompt_validator.runs_dir, CYCLE_ID, "fetch"), [
+        {"uid": uid, "hotkey": _hk(uid), "model_hash": h, "path": "/shard", "reason": None, "group": group,
+         "path_norm": 1.0} for uid, (h, group) in groups.items()])
+
+
+def test_a_near_copy_that_outscores_its_original_gets_0_and_names_it(config):
+    # uid 5's h5 is within 1% of uid 1's h1, which was held first: a copy of uid 1, however well it scores.
+    _write_scores(config, {1: ("h1", [0.5] * 3), 5: ("h5", [1.0] * 3), 2: ("h2", [0.25] * 3)})
+    _write_fetch(config, {1: ("h1", "h1"), 5: ("h5", "h1"), 2: ("h2", "h2")})
+    assert _places(run_reward(config, CYCLE_ID)) == [
+        (0, 1, 0.5, 0.5 / 0.75, None), (1, 2, 0.25, 0.25 / 0.75, None), (None, 5, 0.0, 0.0, _hk(1))]
+
+
+def test_a_near_copy_names_the_hotkey_its_group_s_hash_goes_to_not_the_group_original_s_holder(config):
+    # uid 1 holds h1, the group original, but h1 was first held by uid 3's hotkey: uid 1 is h1's copy, and uid 5's
+    # near-copy is a copy of h1 too, so both name uid 3, the one model of the group that is ranked.
+    _write_scores(config, {1: ("h1", [0.5] * 3), 3: ("h1", [0.5] * 3), 5: ("h5", [1.0] * 3)},
+                  first_seen={"h1": (CUTOFF_TRAINING_CYCLE - 2, _hk(3))})
+    _write_fetch(config, {1: ("h1", "h1"), 3: ("h1", "h1"), 5: ("h5", "h1")})
+    assert _places(run_reward(config, CYCLE_ID)) == [
+        (0, 3, 0.5, 1.0, None), (None, 1, 0.0, 0.0, _hk(3)), (None, 5, 0.0, 0.0, _hk(3))]
+
+
 def test_the_report_posts_a_copy_with_model_score_and_weight_0(config):
     _write_scores(config, {1: ("same", [0.75] * 3), 2: ("same", [0.75] * 3)})
     summary = report.summary_rows(run_reward(config, CYCLE_ID), {_hk(1), _hk(2)}, set(), {})
@@ -356,8 +381,9 @@ def test_the_rules_hash_follows_the_reward_rule(config, monkeypatch):
 
 def test_a_plain_run_ends_with_reward_and_a_reward_rerun_leaves_the_scores(config):
     runs_dir = config.prompt_validator.runs_dir
-    for name in ("cutoff", "fetch", "answers"):
+    for name in ("cutoff", "answers"):
         write_rows(stage_path(runs_dir, CYCLE_ID, name), [{}])
+    _write_fetch(config, {1: ("h1", "h1")})
     _write_scores(config, {1: ("h1", [0.9] * 3)})
 
     run.run_stages(config, CYCLE_ID)  # every earlier stage is done: only reward runs

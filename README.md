@@ -46,7 +46,8 @@ models evaluated are the ones committed on chain at that block (`cutoff.py`).
    `max_models` best by `rank_by`. Production doesn't use that.
 2. **Copies.** Several hotkeys may commit the same model (the same `model_hash`). The model is evaluated once.
    Only its original is ranked: the hotkey whose signed commit held that hash earliest. Every other hotkey that
-   commits it gets 0 (`reward.py:originals`).
+   commits it gets 0 (`reward.py:originals`). From prompt cycle 1413, so does every later near-copy of a model
+   (see **Near-copies** under how an earnings forecast answer is scored).
 3. **Download.** Each model's expert shard is downloaded from Hugging Face at the committed revision and checked
    the way the training validator checks it (`fetch.py`). A shard that can't be downloaded or fails the checks
    isn't evaluated that cycle.
@@ -237,7 +238,7 @@ scoring_methods:
 ```
 
 With them, this release computes `rules_sha256`
-`2a23ebc518e9f1247c0610108eb8e7a00ea9bf1743d5d7bd453bad9917567b71`, the hash of the live rules
+`050d2f07b9d0fbfac05e94e8bae0e2f9309c146834e06779fed245cd8d2ae675`, the hash of the live rules
 (`connito/test/test_prompt_validator_live_rules.py` pins it).
 
 The results add, per answer, `method` (the method that graded it), and per lesson answer: `comparison_score` (the comparison's grade on 0
@@ -259,11 +260,27 @@ with worked examples are in the
    This check is part of the method, not of `answer_format.py`, so it applies only to a task that lists `eps_error`.
 2. **The error.** `|f − a|`, the forecast `f` against the actual change `a`, both in percent.
 3. **The rank.** Per prompt, the valid forecasts are ranked by error, closest first from rank 1. A model (a
-   `model_hash`) takes one place, so copies don't push other models down. Errors equal to 4 decimals share the best
-   rank they span: two models tied for rank 2 both get rank 2, and the next is rank 4.
+   `model_hash`) and its near-copies take one place, so copies don't push other models down. Errors equal to 4
+   decimals go by path norm, lower first, in 1% bands (see **Equal errors**): two models tied for rank 2 both get
+   rank 2, and the next is rank 4.
 4. **The points.** An answer earns `max(10 − rank, 0)` points: ranks 1 to 9 earn 9 down to 1, and every rank below
    earns 0. Its grade is points / 9, from 0 to 1, stored as `expected_score` and published as `jev_score` like any
    other grade. A miss far outside the top 9 costs no more than finishing 10th.
+
+**Near-copies** (`fetch.py:near_copy_groups`). Each downloaded shard is fingerprinted per residual part: of
+`gate_proj`, `up_proj` and `down_proj`, every 256th entry of their tensors; the `residual_router` whole. A model is a
+near-copy of another when the relative distance `‖a − b‖ / ‖b‖` is at most 1% in every part. The models are taken
+earliest first: by the training cycle their hash was first seen in, then signed commit block, then uid. Each joins the
+first group whose original it is a near-copy of, or else starts one. The original keeps the group's place in the rank;
+later near-copies take no place and get 0 in reward, as copies do.
+
+**Equal errors.** An original's path norm is `Σ_j ‖gate_j‖·‖up_j‖·‖down_j‖`, over the shard's residual experts and
+their hidden units `j` (`gate_j` and `up_j` the rows, `down_j` the column). Errors equal to 4 decimals are ordered by
+path norm, lower first, in 1% bands: a norm above 1.01× its band's lowest starts the next band, and each band shares
+the best rank it spans.
+
+Near-copies and the path-norm order apply from prompt cycle 1413. Before it, a place was one `model_hash` and equal
+errors shared the best rank they span.
 
 The grade then goes through the ranking and reward of step 8 like any other. The length multiplier of step 7 applies
 only to lesson answers.

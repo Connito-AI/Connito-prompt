@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 
 import pytest
 from pydantic import ValidationError
@@ -33,13 +34,14 @@ def _eps_cfg(path, sha) -> ScoringMethodCfg:
 
 
 def _ranked(tmp_path, answers, actuals=None):
-    """eps_error's Scored for (prompt, model_hash, forecast text) triples; each prompt's actual change from actuals,
-    else 0.0."""
-    prompts = sorted({p for p, _, _ in answers})
+    """eps_error's Scored for (prompt, model_hash, forecast text, *Item's group and path_norm) tuples; each
+    prompt's actual change from actuals, else 0.0."""
+    prompts = sorted({p for p, *_ in answers})
     actuals = actuals or {}
     path, sha = _answers_file(tmp_path, [{"prompt_id": f"ans-{p}", "content_hash": _sha(p),
                                           "eps_pct_change": actuals.get(p, 0.0)} for p in prompts])
-    items = [Item({"prompt_id": p, "content_hash": _sha(p)}, text, model_hash) for p, model_hash, text in answers]
+    items = [Item({"prompt_id": p, "content_hash": _sha(p)}, text, model_hash, *near)
+             for p, model_hash, text, *near in answers]
     return eps.EpsError().score(items, Context(TASK, _eps_cfg(path, sha).parsed(), None))
 
 
@@ -129,6 +131,57 @@ def test_copies_share_their_original_s_place_and_push_no_one_down(tmp_path):
     assert [s.details["error_rank"] for s in scored] == [1, 1, 3]
 
 
+def _places(scored):
+    return [(s.details["error_rank"], s.details["rank_points"]) for s in scored]
+
+
+def test_a_near_copy_group_takes_one_place_its_original_s_and_its_copies_share_it(tmp_path):
+    # h2 is a near-copy of h1 and closer, but only h1's answer (3 off) places the group: h3 (2 off) keeps rank 1, and
+    # h2 shares h1's place as h4, an exact copy of h1, does.
+    scored = _ranked(tmp_path, [("p", "h1", _f(3), "h1", 10.0), ("p", "h2", _f(1), "h1", 10.0),
+                                ("p", "h3", _f(2), "h3", 10.0), ("p", "h1", _f(3), "h1", 10.0)])
+    assert _places(scored) == [(2, 8), (2, 8), (1, 9), (2, 8)]
+
+
+def test_a_group_whose_original_has_no_valid_forecast_takes_no_place(tmp_path):
+    scored = _ranked(tmp_path, [("p", "h1", "cut off", "h1", 10.0), ("p", "h2", _f(1), "h1", 10.0),
+                                ("p", "h3", _f(2), "h3", 10.0)])
+    assert [(*p, s.score) for p, s in zip(_places(scored), scored, strict=True)] == [
+        (None, None, 0.0), (None, None, 0.0), (1, 9, 5.0)]
+
+
+def test_equal_errors_go_by_the_smaller_path_norm_and_the_ranks_continue(tmp_path):
+    scored = _ranked(tmp_path, [("p", "a", _f(2), "a", 120.0), ("p", "b", _f(-2), "b", 100.0),
+                                ("p", "c", _f(2), "c", 110.0), ("p", "d", _f(1), "d", 500.0),
+                                ("p", "e", _f(3), "e", 1.0)])
+    assert _places(scored) == [(4, 6), (2, 8), (3, 7), (1, 9), (5, 5)]
+
+
+def test_norms_within_1_percent_of_their_band_s_smallest_share_its_best_rank(tmp_path):
+    # 100.9 is within 1% of 100; 101.5 is not, so it starts a band that 102.4 (within 1% of 101.5) joins, though
+    # 102.4 is beyond 1% of 100: a band is measured from its smallest, not chained from its last.
+    norms = [100.0, 100.9, 101.5, 102.4, 104.0]
+    scored = _ranked(tmp_path, [("p", f"h{n}", _f(2), f"h{n}", norm) for n, norm in enumerate(norms)]
+                     + [("p", "next", _f(3), "next", 1.0)])
+    assert [s.details["error_rank"] for s in scored] == [1, 1, 3, 3, 5, 6]
+    # Exactly 1% is in the band.
+    scored = _ranked(tmp_path, [("p", "a", _f(2), "a", 200.0), ("p", "b", _f(2), "b", 202.0)])
+    assert [s.details["error_rank"] for s in scored] == [1, 1]
+
+
+def test_a_place_with_no_path_norm_ranks_after_the_measured_ones_at_its_error_in_one_band(tmp_path):
+    scored = _ranked(tmp_path, [("p", "a", _f(2)), ("p", "b", _f(2), "b", 200.0), ("p", "c", _f(-2)),
+                                ("p", "d", _f(2), "d", 100.0), ("p", "e", _f(5)), ("p", None, _f(1))])
+    assert [s.details["error_rank"] for s in scored] == [4, 3, 4, 2, 6, 1]
+
+
+def test_a_non_finite_path_norm_ranks_like_no_norm(tmp_path):
+    # A dead unit with a huge down column overflows the norm to inf, and 0 x inf is nan: neither may join a band.
+    scored = _ranked(tmp_path, [("p", "n", _f(2), "n", math.nan), ("p", "b", _f(2), "b", 200.0),
+                                ("p", "i", _f(2), "i", math.inf), ("p", "a", _f(2), "a", 100.0)])
+    assert [s.details["error_rank"] for s in scored] == [3, 2, 3, 1]
+
+
 def test_each_prompt_is_ranked_on_its_own_against_its_own_actual(tmp_path):
     scored = _ranked(tmp_path, [("p1", "a", _f(10)), ("p1", "b", _f(0)), ("p2", "a", _f(10)), ("p2", "b", _f(0))],
                      {"p1": 9.0, "p2": -1.0})
@@ -174,6 +227,35 @@ def test_the_scores_stage_ranks_the_second_closest_model_second(config, fake, tm
     rows = {(r["uid"], r["prompt_id"]): r for r in _scores(config)}
     assert [(rows[(u, "p1")]["error_rank"], rows[(u, "p1")]["expected_score"]) for u in (1, 2, 3)] == \
            [(1, 1.0), (2, round(8 / 9, 4)), (1, 1.0)]  # the copy (uid 3) takes no place
+
+
+def _fetch(config, groups):  # noqa: F811
+    """Fetch rows for uids 1 to 3 (scores' HASHES): uid -> (its near-copy group, its own path norm)."""
+    hashes = {1: "h1", 2: "h2", 3: "h1"}
+    write_rows(stage_path(config.prompt_validator.runs_dir, CYCLE_ID, "fetch"), [
+        {"uid": u, "hotkey": f"hk{u}", "model_hash": h, "path": "/shard", "reason": None, "group": groups[u][0],
+         "path_norm": groups[u][1]} for u, h in hashes.items()])
+
+
+def test_the_scores_stage_passes_each_answer_its_group_and_the_group_original_s_norm(config, fake,  # noqa: F811
+                                                                                     tmp_path):
+    _setup(config, tmp_path, {"h1": REASONING + "FORECAST: -40.0", "h2": REASONING + "FORECAST: -35.0"},
+           answer_for=("p1", "p2"))
+    # uid 2's h2 is the group original though uid 1 is lower: h1 (uids 1 and 3) is its near-copy and, though closer,
+    # takes no place and shares h2's.
+    _fetch(config, {1: ("h2", 99.0), 2: ("h2", 10.0), 3: ("h2", 99.0)})
+    run.run_stages(config, CYCLE_ID, "scores")
+    rows = {(r["uid"], r["prompt_id"]): r for r in _scores(config)}
+    assert [(rows[(u, "p1")]["abs_error_pp"], rows[(u, "p1")]["error_rank"]) for u in (1, 2, 3)] == [
+        (1.22, 1), (6.22, 1), (1.22, 1)]
+
+    # Two groups at one error: the smaller norm, h2's, ranks first; uid 1 is lower but not first.
+    _setup(config, tmp_path, {"h1": REASONING + "FORECAST: -40.0", "h2": REASONING + "FORECAST: -40.0"},
+           answer_for=("p1", "p2"))
+    _fetch(config, {1: ("h1", 20.0), 2: ("h2", 10.0), 3: ("h1", 20.0)})
+    run.run_stages(config, CYCLE_ID, "scores")
+    rows = {(r["uid"], r["prompt_id"]): r for r in _scores(config)}
+    assert [rows[(u, "p1")]["error_rank"] for u in (1, 2, 3)] == [2, 1, 2]
 
 
 def test_a_prompt_with_no_answer_in_the_file_stops_the_stage(config, fake, tmp_path):  # noqa: F811

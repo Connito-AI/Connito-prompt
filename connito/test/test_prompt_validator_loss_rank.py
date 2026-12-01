@@ -735,7 +735,7 @@ def production(monkeypatch, tmp_path):
 
 
 def test_the_production_rules_hash_by_incentive_is_unchanged(production):
-    rules = "7fe8caa684200a32556f72cc0f91d08f2a0a7a89289f31020cca8a981e0b0c2b"
+    rules = "f15b9aa0dacbd996f58ab8f2d65ab837b193f23933993e115c914f88c278937c"
 
     assert snapshot.rules_sha256(production, PRODUCTION_BASE) == rules
     loss_settings = {"loss_rank": LossRankCfg(min_scored=3, url="https://other.example/{uid}")}
@@ -746,7 +746,7 @@ def test_the_production_rules_hash_by_loss_is_pinned(production):
     loss = production.model_copy(update={"rank_by": "loss"})
 
     assert snapshot.rules_sha256(loss, PRODUCTION_BASE) == (
-        "d372e2fdc286b0f8bf176fa45ac361cb4f7b3ac19ee482ae89d77bf1b2d9a157")
+        "be49b9b2c16d8727d9d05a7536dc4527790ca4ac3f06c20539f2c3e33277c334")
 
 
 @pytest.mark.parametrize("change", [
@@ -780,7 +780,7 @@ def test_the_loss_rules_hash_follows_the_selection_rule(production, monkeypatch)
 
 # --- model_selection: all ------------------------------------------------------------------------------------------
 
-ALL_RULES = "af85e37091878ccd848d73e13c189b6c6f3001302e1ef790f9e721c45194126f"
+ALL_RULES = "d02d65dcf347080dc308b3f2d64ffcea9e4bcdf50bf0709d94159a837961742b"
 
 
 def test_the_production_rules_hash_with_every_model_is_pinned(production):

@@ -11,6 +11,9 @@ import shutil
 from collections import Counter, defaultdict
 from pathlib import Path
 
+import numpy as np
+from safetensors import safe_open
+
 from connito.prompt_validator.snapshot import MODEL_FIELDS, check_rules
 from connito.prompt_validator.stage_io import read_rows, stage_path, under_root, write_rows
 from connito.shared.app_logging import structlog
@@ -28,6 +31,7 @@ logger = structlog.get_logger(__name__)
 
 # A rerun retries download failures and a check that raised; any other check result on a pinned revision is final.
 RETRIED_REASONS = ("timeout", "repo_unavailable", "file_missing", "download_error", "unknown")
+PARTS = ("gate_proj", "up_proj", "down_proj", "residual_router")  # fingerprinted apart, as snapshot.COPY_REWARD says
 
 
 # A progress row is reused only for the same commit, every field the checks read: a retaken snapshot may hold a new one.
@@ -77,6 +81,30 @@ def _check(model: dict, path: Path, expected: dict[str, TensorSpec]) -> str | No
     if not checkpoint.hash_verified:
         return "hash"
     return "unknown"
+
+
+def fingerprint(path: str | Path) -> tuple[dict[str, np.ndarray], float]:
+    """A shard's per-part samples and its path norm, as snapshot.COPY_REWARD and eps_error.RULES say."""
+    with safe_open(str(path), framework="pt", device="cpu") as f:
+        tensors = {key: f.get_tensor(key).float() for key in sorted(f.keys())}
+    parts = {part: np.concatenate([t.flatten()[:: 1 if part == "residual_router" else 256].numpy()
+                                   for key, t in tensors.items() if f".{part}." in key]) for part in PARTS}
+    path_norm = sum((t.norm(dim=1) * tensors[key.replace("gate_proj", "up_proj")].norm(dim=1)
+                     * tensors[key.replace("gate_proj", "down_proj")].norm(dim=0)).sum()
+                    for key, t in tensors.items() if ".gate_proj." in key)
+    return parts, float(path_norm)
+
+
+def near_copy_groups(models: list[dict], prints: dict[str, dict]) -> dict[str, str]:
+    """model_hash -> its group original's model_hash, as snapshot.COPY_REWARD says."""
+    groups: dict[str, str] = {}
+    # By first-seen cycle before block: the block is renewed each cycle, so a copier could commit first.
+    for m in sorted(models, key=lambda m: ([float("inf") if m.get(f) is None else m[f]
+                                            for f in ("first_seen_training_cycle", "signed_commit_block")], m["uid"])):
+        if (h := m["model_hash"]) not in groups:
+            groups[h] = next((o for o in dict.fromkeys(groups.values()) if all(np.linalg.norm(
+                prints[h][p] - prints[o][p]) / np.linalg.norm(prints[o][p]) <= 0.01 for p in PARTS)), h)
+    return groups
 
 
 def shards_dir(pv, scoring_cycle_id: int) -> Path:
@@ -196,5 +224,9 @@ def run_fetch(config, scoring_cycle_id: int) -> list[dict]:
     for source_dir in models_dir.iterdir():
         if source_dir not in kept:
             shutil.rmtree(source_dir, ignore_errors=True)
+    prints = {h: fingerprint(p) for h, p in {row["model_hash"]: row["path"] for row in rows if row["path"]}.items()}
+    groups = near_copy_groups([m for m in models if results[_identity(m)]["path"]],
+                              {h: parts for h, (parts, _) in prints.items()})
     logger.info("fetch done", reasons=dict(Counter(row["reason"] for row in rows)))
-    return [{field: row[field] for field in ("uid", "hotkey", "path", "reason")} for row in rows]
+    return [{**{field: row[field] for field in ("uid", "hotkey", "model_hash", "path", "reason")}, "group": row["path"]
+             and groups[row["model_hash"]], "path_norm": row["path"] and prints[row["model_hash"]][1]} for row in rows]

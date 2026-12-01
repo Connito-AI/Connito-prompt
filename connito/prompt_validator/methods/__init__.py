@@ -14,6 +14,8 @@ class Item:
     prompt: dict  # the prompt's snapshot row
     answer: str
     model_hash: str | None = None  # the answering model's, for a method that ranks one place per model
+    group: str | None = None  # its near-copy group's original model_hash (fetch.near_copy_groups)
+    path_norm: float | None = None  # the group original's path norm
 
 
 @dataclass(frozen=True)

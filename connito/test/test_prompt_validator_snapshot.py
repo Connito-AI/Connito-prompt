@@ -14,7 +14,14 @@ from bittensor.sp_core import Keypair
 from pydantic import ValidationError
 
 from connito.prompt_validator import cutoff, reward, run, snapshot
-from connito.prompt_validator.config import LessonLengthCfg, PromptValidatorCfg, PromptValidatorConfig, VllmCfg
+from connito.prompt_validator.config import (
+    LessonLengthCfg,
+    PromptValidatorCfg,
+    PromptValidatorConfig,
+    ScoringMethodCfg,
+    VllmCfg,
+)
+from connito.prompt_validator.methods.eps_error import EpsError
 from connito.prompt_validator.stage_io import read_rows, stage_path, write_rows
 from connito.shared.checkpoints import ChainCheckpoint, ChainCheckpoints
 from connito.shared.config import CycleCfg, ModelCfg, ResidualCfg
@@ -208,6 +215,13 @@ def chain(monkeypatch, tmp_path):
 
 def _models(config):
     return read_rows(stage_path(config.prompt_validator.runs_dir, CYCLE_ID, "snapshot").parent / "models.jsonl")
+
+
+def test_the_answers_file_is_owner_only(config, chain, monkeypatch):
+    monkeypatch.setattr(snapshot, "take_answers", lambda *args: ({"t": b"{}\n"}, {}))
+    snapshot.run_snapshot(config, CYCLE_ID)
+    path = stage_path(config.prompt_validator.runs_dir, CYCLE_ID, "snapshot").parent / snapshot.answers_file_name("t")
+    assert path.read_bytes() == b"{}\n" and path.stat().st_mode & 0o777 == 0o600
 
 
 def test_other_groups_are_dropped(config, chain):
@@ -471,6 +485,25 @@ def test_rules_hash_follows_the_copy_rule(tmp_path, monkeypatch):
     rules = snapshot.rules_sha256(pv, _base())
 
     monkeypatch.setattr(snapshot, "COPY_REWARD", "another rule")
+    assert snapshot.rules_sha256(pv, _base()) != rules
+
+
+def test_the_near_copy_and_path_norm_rules_are_in_the_rules_hash(tmp_path, monkeypatch):
+    pv = PromptValidatorCfg(prompts_path=tmp_path / "prompts.jsonl")
+    rules = snapshot.rules_sha256(pv, _base())
+    assert "within 1%" in snapshot.COPY_REWARD and "every 256th entry from the first" in snapshot.COPY_REWARD
+    assert "walked by first_seen_training_cycle, then signed commit block, either missing last, then uid" in (
+        snapshot.COPY_REWARD)
+    monkeypatch.setattr(snapshot, "COPY_REWARD", snapshot.COPY_REWARD.split(", near-copies too")[0])
+    assert snapshot.rules_sha256(pv, _base()) != rules
+
+    pv.scoring_methods = {"earnings": ScoringMethodCfg(method="eps_error",
+                                                       settings={"answers_source": "prompt_record"})}
+    rules = snapshot.rules_sha256(pv, _base())
+    for text in (EpsError.RULES, EpsError.RULES_PROMPT_RECORD):
+        assert "one place per near-copy group" in text and "path norm" in text and "1.01 x" in text
+    assert "prompt-record serves" in EpsError.RULES_PROMPT_RECORD and EpsError.RULES_PROMPT_RECORD != EpsError.RULES
+    monkeypatch.setattr(EpsError, "RULES_PROMPT_RECORD", EpsError.RULES_PROMPT_RECORD.split("; equal errors")[0])
     assert snapshot.rules_sha256(pv, _base()) != rules
 
 
@@ -800,7 +833,7 @@ def test_config_with_a_role_other_than_validator_does_not_load(tmp_path, monkeyp
 def test_the_hf_engines_rules_hash_is_pinned_and_ignores_a_vllm_section(tmp_path):
     # With engine "hf", a vllm section changes no snapshot's rules.
     pv = PromptValidatorCfg(prompts_path=Path("/prompts.jsonl"))
-    assert snapshot.rules_sha256(pv, _base()) == "112fef30cb4b6650617191bfb2035d2a9a0218909967435de8fbf63ff154ff58"
+    assert snapshot.rules_sha256(pv, _base()) == "7ea75b6f69c01f8ea752ae387be382f11f1a9777140a6dd306d26aba6b18d383"
     vllm = VllmCfg(python=tmp_path / "python", checkpoint=tmp_path)
     assert snapshot.rules_sha256(pv.model_copy(update={"vllm": vllm}), _base()) == snapshot.rules_sha256(pv, _base())
 
