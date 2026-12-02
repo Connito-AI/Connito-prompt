@@ -3,9 +3,9 @@ sha256, ranked among the cycle's answers to the prompt. Its format check is here
 hash moves only for a task that lists it.
 
 Per prompt, the valid forecasts are ranked by their absolute error, closest first (rank 1), one place per near-copy
-group so copies take no place; ties go by path norm in 1% bands (RULES). An answer scores max(10 - rank, 0) points
+group so copies take no place; ties share the best rank they span. An answer scores max(10 - rank, 0) points
 (ranks 1 to 9 earn 9 down to 1), as expected_score points / 9. An answer with no valid forecast scores 0 and takes no
-rank.
+rank. Reward breaks equal means by path norm in 1% bands (RULES, reward.norm_bands).
 
 The answers file is JSONL, one object per prompt of the task:
     {"content_hash": "<sha256 hex of the prompt text>", "prompt_id": "<any string>", "eps_pct_change": -41.22}
@@ -136,15 +136,11 @@ MAX_POINTS = POINTS_FROM - 1
 
 
 def _places(errors: dict) -> dict:
-    """key -> (rank, points) for the keys' (absolute error, path norm), closest first from rank 1; equal errors (to 4
-    decimals) go by norm in 1% bands, each sharing the best rank it spans."""
-    rounded = {key: (round(error, 4), norm) for key, (error, norm) in errors.items()}
-    places, error_at, low, rank = {}, None, None, None
-    for n, key in enumerate(sorted(rounded, key=rounded.get)):
-        if rounded[key][0] != error_at or rounded[key][1] > 1.01 * low:
-            (error_at, low), rank = rounded[key], n + 1
-        places[key] = (rank, max(POINTS_FROM - rank, 0))
-    return places
+    """key -> (rank, points) for the keys' absolute errors, closest first from rank 1; equal errors (to 4 decimals)
+    share the best rank they span."""
+    rounded = {key: round(error, 4) for key, error in errors.items()}
+    ranks = {error: 1 + sum(e < error for e in rounded.values()) for error in set(rounded.values())}
+    return {key: (ranks[error], max(POINTS_FROM - ranks[error], 0)) for key, error in rounded.items()}
 
 
 class EpsError:
@@ -155,11 +151,12 @@ class EpsError:
         "'FORECAST:', else it scores 0 and takes no rank (a cut-off answer has no such line); per prompt, the valid "
         "forecasts f are ranked by |f - a| against the actual change a, both in percent, closest first from rank 1, "
         "one place per near-copy group (see copy_reward), taken by its original model_hash's answer and shared by "
-        "its copies, none if that answer has no valid forecast; equal errors to 4 decimals go by that original's path "
-        "norm, the float32 sum over the shard's residual experts and their hidden units j of ||gate_proj[j,:]|| x "
-        "||up_proj[j,:]|| x ||down_proj[:,j]||, ascending in bands: a norm above 1.01 x its band's smallest starts "
-        "another, no norm or a non-finite one makes one band last, and a band shares the best rank it spans; an "
-        "answer earns max(10 - rank, 0) points and scores 5 x points / 9; no Jev call"
+        "its copies, none if that answer has no valid forecast; equal errors to 4 decimals share the best rank they "
+        "span; an answer earns max(10 - rank, 0) points and scores 5 x points / 9; no Jev call; in reward, equal "
+        "means rounded to 9 decimals go by the original's path norm, the float32 sum over the shard's residual "
+        "experts and their hidden units j of ||gate_proj[j,:]|| x ||up_proj[j,:]|| x ||down_proj[:,j]||, ascending "
+        "in bands: a norm above 1.01 x its band's smallest starts another, no norm or a non-finite one makes one "
+        "band last, and a band shares the best place it spans"
     )
     #: answers_source prompt_record: the same rules, but the answers are prompt-record's for the cycle.
     RULES_PROMPT_RECORD: ClassVar[str] = RULES.replace(
@@ -206,9 +203,8 @@ class EpsError:
         errors: dict[str, dict] = {}
         for i, (content_hash, key), forecast in zip(items, keys, forecasts, strict=True):
             if forecast is not None and i.group in (None, i.model_hash):
-                norm = i.path_norm if i.path_norm is not None and math.isfinite(i.path_norm) else math.inf  # last
                 errors.setdefault(content_hash, {}).setdefault(
-                    key, (abs(forecast - answers[content_hash]["eps_pct_change"]), norm))
+                    key, abs(forecast - answers[content_hash]["eps_pct_change"]))
         places = {content_hash: _places(by_key) for content_hash, by_key in errors.items()}
         out = []
         for (content_hash, key), forecast in zip(keys, forecasts, strict=True):

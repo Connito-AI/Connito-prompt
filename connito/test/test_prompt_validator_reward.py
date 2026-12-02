@@ -1,5 +1,6 @@
 import functools
 import logging
+import math
 import re
 from types import SimpleNamespace
 
@@ -7,7 +8,7 @@ import pytest
 from bittensor.sp_core import Keypair
 
 from connito.prompt_validator import report, run, snapshot
-from connito.prompt_validator.config import PromptValidatorCfg
+from connito.prompt_validator.config import PromptValidatorCfg, ScoringMethodCfg
 from connito.prompt_validator.reward import run_reward
 from connito.prompt_validator.snapshot import rules_sha256
 from connito.prompt_validator.stage_io import read_rows, stage_path, write_rows
@@ -238,6 +239,59 @@ def _write_fetch(config, groups: dict[int, tuple[str, str]]) -> None:
     write_rows(stage_path(config.prompt_validator.runs_dir, CYCLE_ID, "fetch"), [
         {"uid": uid, "hotkey": _hk(uid), "model_hash": h, "path": "/shard", "reason": None, "group": group,
          "path_norm": 1.0} for uid, (h, group) in groups.items()])
+
+
+def _eps(config, norms: dict[int, float]) -> None:
+    """An eps_error config, re-hashed, whose fetch rows give uid -> its own hash's path norm (a uid not listed has
+    none)."""
+    config.prompt_validator.scoring_methods = {"earnings": ScoringMethodCfg(
+        method="eps_error", settings={"answers_path": "/a.jsonl", "answers_sha256": "a" * 64})}
+    _write_snapshot(config, PROMPT_IDS)
+    write_rows(stage_path(config.prompt_validator.runs_dir, CYCLE_ID, "fetch"), [
+        {"uid": uid, "hotkey": _hk(uid), "model_hash": f"h{uid}", "path": "/shard", "reason": None, "group": f"h{uid}",
+         "path_norm": norm} for uid, norm in norms.items()])
+
+
+def test_with_eps_error_equal_means_go_by_path_norm_in_1_percent_bands_none_or_non_finite_last(config):
+    # 100.9 is within 1% of 100; 101.5 starts a band that 102.4 joins; no norm (uid 5) and nan (uid 6) share one last.
+    _write_scores(config, {7: ("h7", [0.75] * 3), **{uid: (f"h{uid}", [0.5] * 3) for uid in range(1, 7)}})
+    norms = {7: 500.0, 1: 101.5, 2: 100.0, 3: 100.9, 4: 102.4, 6: math.nan}
+    _eps(config, norms)
+    assert [(r["rank"], r["uid"]) for r in run_reward(config, CYCLE_ID)] == [
+        (0, 7), (1, 2), (1, 3), (3, 1), (3, 4), (5, 5), (5, 6)]
+    # Without an eps_error task the norms decide nothing.
+    config.prompt_validator.scoring_methods = {}
+    _write_snapshot(config, PROMPT_IDS)
+    assert [(r["rank"], r["uid"]) for r in run_reward(config, CYCLE_ID)] == [
+        (0, 7), (1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6)]
+
+
+def test_with_eps_error_exactly_1_percent_is_in_the_band_and_a_fetch_row_without_a_norm_goes_last(config):
+    _write_scores(config, {uid: (f"h{uid}", [0.5] * 3) for uid in range(1, 5)})
+    _eps(config, {1: 200.0, 2: 202.0, 3: 202.00001, 4: 100.0})
+    fetch_path = stage_path(config.prompt_validator.runs_dir, CYCLE_ID, "fetch")
+    # uid 4's row is from a fetch stage that wrote no path_norm: no norm, so last.
+    write_rows(fetch_path, [{k: v for k, v in r.items() if r["uid"] != 4 or k != "path_norm"}
+                            for r in read_rows(fetch_path)])
+    assert [(r["rank"], r["uid"]) for r in run_reward(config, CYCLE_ID)] == [(0, 1), (0, 2), (2, 3), (3, 4)]
+
+
+def test_with_eps_error_a_norm_band_tied_at_the_cut_is_weighted_whole(config):
+    config.prompt_validator.reward_top_miners = 2
+    _write_scores(config, {1: ("h1", [0.75] * 3), 2: ("h2", [0.5] * 3), 3: ("h3", [0.5] * 3), 4: ("h4", [0.5] * 3)})
+    _eps(config, {1: 1.0, 2: 100.0, 3: 101.0, 4: 200.0})
+    rows = _by_uid(run_reward(config, CYCLE_ID))
+    assert {uid: (r["rank"], r["weight"]) for uid, r in rows.items()} == {
+        1: (0, 0.75 / 1.75), 2: (1, 0.5 / 1.75), 3: (1, 0.5 / 1.75), 4: (3, 0.0)}
+
+
+def test_with_eps_error_means_equal_to_9_decimals_are_equal(config):
+    # uid 1's mean is 0.19999999999999998 and uid 2's 0.2: equal, so uid 1's smaller norm puts it first.
+    _write_scores(config, {1: ("h1", [0.1, 0.2, 0.3]), 2: ("h2", [0.2] * 3)})
+    _eps(config, {1: 100.0, 2: 200.0})
+    rows = run_reward(config, CYCLE_ID)
+    assert rows[0]["mean_score"] != rows[1]["mean_score"]
+    assert [(r["rank"], r["uid"]) for r in rows] == [(0, 1), (1, 2)]
 
 
 def test_a_near_copy_that_outscores_its_original_gets_0_and_names_it(config):

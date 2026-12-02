@@ -147,7 +147,7 @@ models evaluated are the ones committed on chain at that block (`cutoff.py`).
    - to be ranked, a model needs a grade on at least 20 prompts (`reward_min_prompts`). An answer that failed its
      format check counts, as a grade of 0;
    - the 3 best means share the reward in proportion to their means, and a tie for third includes every model
-     tied;
+     tied (with an earnings forecast task, equal means go by path norm first: see **Equal means**);
    - a mean of 0 earns nothing.
 9. **Publishing.** The results go to the subnet's prompt API (`report.py`), where you can read them with
    `GET /v1/miner/results`. The validator here sets no chain weights. The training validator blends these results
@@ -238,7 +238,7 @@ scoring_methods:
 ```
 
 With them, this release computes `rules_sha256`
-`050d2f07b9d0fbfac05e94e8bae0e2f9309c146834e06779fed245cd8d2ae675`, the hash of the live rules
+`1b7caa0c60b5a60091c342211bf83d76d581fd68b50ced75611c6827d75450a4`, the hash of the live rules
 (`connito/test/test_prompt_validator_live_rules.py` pins it).
 
 The results add, per answer, `method` (the method that graded it), and per lesson answer: `comparison_score` (the comparison's grade on 0
@@ -261,8 +261,7 @@ with worked examples are in the
 2. **The error.** `|f − a|`, the forecast `f` against the actual change `a`, both in percent.
 3. **The rank.** Per prompt, the valid forecasts are ranked by error, closest first from rank 1. A model (a
    `model_hash`) and its near-copies take one place, so copies don't push other models down. Errors equal to 4
-   decimals go by path norm, lower first, in 1% bands (see **Equal errors**): two models tied for rank 2 both get
-   rank 2, and the next is rank 4.
+   decimals share the best rank they span: two models tied for rank 2 both get rank 2, and the next is rank 4.
 4. **The points.** An answer earns `max(10 − rank, 0)` points: ranks 1 to 9 earn 9 down to 1, and every rank below
    earns 0. Its grade is points / 9, from 0 to 1, stored as `expected_score` and published as `jev_score` like any
    other grade. A miss far outside the top 9 costs no more than finishing 10th.
@@ -274,13 +273,14 @@ earliest first: by the training cycle their hash was first seen in, then signed 
 first group whose original it is a near-copy of, or else starts one. The original keeps the group's place in the rank;
 later near-copies take no place and get 0 in reward, as copies do.
 
-**Equal errors.** An original's path norm is `Σ_j ‖gate_j‖·‖up_j‖·‖down_j‖`, over the shard's residual experts and
-their hidden units `j` (`gate_j` and `up_j` the rows, `down_j` the column). Errors equal to 4 decimals are ordered by
-path norm, lower first, in 1% bands: a norm above 1.01× its band's lowest starts the next band, and each band shares
-the best rank it spans.
+**Equal means** (`reward.py:norm_bands`). With an `eps_error` task in the config, as in production, path norm breaks
+ties between equal cycle scores in reward (step 8): models whose mean `expected_score` is equal to 9 decimals are
+ordered by path norm, lower first, in 1% bands: a norm above 1.01× its band's lowest starts the next band, and each
+band shares the best place it spans. A model's path norm is `Σ_j ‖gate_j‖·‖up_j‖·‖down_j‖`, over the shard's
+residual experts and their hidden units `j` (`gate_j` and `up_j` the rows, `down_j` the column).
 
-Near-copies and the path-norm order apply from prompt cycle 1413. Before it, a place was one `model_hash` and equal
-errors shared the best rank they span.
+Near-copies apply from prompt cycle 1413 (before it, a place was one `model_hash`), and the path-norm order of
+equal means from prompt cycle 1415. Cycles 1413 and 1414 used path norm per prompt instead, on equal errors.
 
 The grade then goes through the ranking and reward of step 8 like any other. The length multiplier of step 7 applies
 only to lesson answers.

@@ -8,7 +8,7 @@ from test_prompt_validator_loss_rank import PRODUCTION_BASE, production  # noqa:
 from connito.prompt_validator import snapshot
 from connito.prompt_validator.config import LessonLengthCfg, ScoringMethodCfg
 
-LIVE_RULES = "050d2f07b9d0fbfac05e94e8bae0e2f9309c146834e06779fed245cd8d2ae675"
+LIVE_RULES = "1b7caa0c60b5a60091c342211bf83d76d581fd68b50ced75611c6827d75450a4"
 REFERENCES_SHA256 = "3a1671112c0cdb22987f77b134891008e3270a6795f99ac3861dfceb92bbe89a"
 
 

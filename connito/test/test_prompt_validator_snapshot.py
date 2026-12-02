@@ -502,6 +502,7 @@ def test_the_near_copy_and_path_norm_rules_are_in_the_rules_hash(tmp_path, monke
     rules = snapshot.rules_sha256(pv, _base())
     for text in (EpsError.RULES, EpsError.RULES_PROMPT_RECORD):
         assert "one place per near-copy group" in text and "path norm" in text and "1.01 x" in text
+        assert "in reward, equal means rounded to 9 decimals go by the original's path norm" in text
     assert "prompt-record serves" in EpsError.RULES_PROMPT_RECORD and EpsError.RULES_PROMPT_RECORD != EpsError.RULES
     monkeypatch.setattr(EpsError, "RULES_PROMPT_RECORD", EpsError.RULES_PROMPT_RECORD.split("; equal errors")[0])
     assert snapshot.rules_sha256(pv, _base()) != rules

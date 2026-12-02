@@ -63,15 +63,14 @@ def run_scores(config, scoring_cycle_id: int) -> list[dict]:
     for i in sent:
         by_task.setdefault(tasks[i], []).append(i)
     fetch_path = stage_path(pv.runs_dir, scoring_cycle_id, "fetch")  # none when scoring answers written by other means
-    fetched = [r for r in read_rows(fetch_path) if r["path"]] if fetch_path.exists() else []
-    norms = {r["model_hash"]: r["path_norm"] for r in fetched}
-    near = {(r["uid"], r["hotkey"]): (r["group"], norms[r["group"]]) for r in fetched}
+    groups = {(r["uid"], r["hotkey"]): r["group"] for r in (read_rows(fetch_path) if fetch_path.exists() else ())
+              if r["path"]}
     detail_fields = method_fields(pv)[1:]
     results = [FORMAT_FAILED | dict.fromkeys(detail_fields)] * len(answers)
     for task, indices in by_task.items():
         cfg = method_of(pv, task)
         items = [Item(prompts[answers[i]["prompt_id"]], answers[i]["text"], answers[i]["model_hash"],
-                      *near.get((answers[i]["uid"], answers[i]["hotkey"]), (None, None))) for i in indices]
+                      groups.get((answers[i]["uid"], answers[i]["hotkey"]))) for i in indices]
         for i, s in zip(indices, REGISTRY[cfg.method].score(
                 items, Context(task, cfg.parsed(), client, snapshot_dir, meta)), strict=True):
             level = s.score if s.level is None else s.level
